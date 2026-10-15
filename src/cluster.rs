@@ -9,7 +9,7 @@ use crate::net::Network;
 use crate::options::Options;
 use crate::placement::place;
 use crate::storagenode::StorageNode;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Per-node status line.
 #[derive(Clone, Debug)]
@@ -54,6 +54,22 @@ pub struct Cluster {
     pub(crate) metas: BTreeMap<u32, MetaNode>,
     pub(crate) client_inbox: Vec<(NodeId, Message)>,
     pub(crate) next_req: u64,
+    // Fault scheduled to fire mid-operation, after N more message deliveries.
+    mid_op: Option<MidOp>,
+}
+
+/// A fault armed to land in the middle of an in-flight operation, counted in
+/// message deliveries rather than whole client calls.
+struct MidOp {
+    after: u32,
+    action: MidOpAction,
+}
+
+enum MidOpAction {
+    /// Crash a storage node once the countdown elapses.
+    CrashStorage(u32),
+    /// Make a storage node silently drop its next `n` fsyncs.
+    FailFsync(u32, u32),
 }
 
 impl Cluster {
@@ -81,6 +97,7 @@ impl Cluster {
             metas,
             client_inbox: Vec::new(),
             next_req: 0,
+            mid_op: None,
         };
         c.refresh_meta_roles();
         c
@@ -146,6 +163,7 @@ impl Cluster {
         for (f, t, m) in out {
             self.net.send(f, t, &m);
         }
+        self.tick_mid_op();
         true
     }
 
@@ -192,14 +210,121 @@ impl Cluster {
             .update_membership(live_storage, self.opts.replication_factor);
     }
 
-    /// Take a storage node offline. Its stored bytes are retained.
+    /// Take a storage node offline, losing its page cache and any writes that
+    /// were never fsynced. The durable log survives for recovery to replay.
     pub fn crash_node(&mut self, idx: u32) {
         self.net.crash(NodeId::Storage(idx));
+        if let Some(n) = self.storages.get_mut(&idx) {
+            n.crash();
+        }
     }
 
-    /// Bring a storage node back online with its store intact.
+    /// Bring a storage node back online, replaying its durable log first.
     pub fn recover_node(&mut self, idx: u32) {
+        if let Some(n) = self.storages.get_mut(&idx) {
+            n.recover();
+        }
         self.net.recover(NodeId::Storage(idx));
+    }
+
+    /// Arm a storage node to silently drop its next `n` fsyncs: it still acks
+    /// the writes, but they do not reach the durable log, so a later crash
+    /// loses them. Models a lying write cache / power loss after an ack.
+    pub fn fail_fsync(&mut self, idx: u32, n: u32) {
+        if let Some(node) = self.storages.get_mut(&idx) {
+            node.fail_next_fsyncs(n);
+        }
+    }
+
+    /// Schedule `crash_node(idx)` to fire after `deliveries` more messages are
+    /// pumped, landing the crash in the middle of an in-flight operation.
+    pub fn crash_storage_after(&mut self, idx: u32, deliveries: u32) {
+        self.mid_op = Some(MidOp {
+            after: deliveries,
+            action: MidOpAction::CrashStorage(idx),
+        });
+    }
+
+    /// Schedule `fail_fsync(idx, n)` to arm after `deliveries` more messages are
+    /// pumped, so the durability gap opens mid-operation.
+    pub fn fail_fsync_after(&mut self, idx: u32, deliveries: u32, n: u32) {
+        self.mid_op = Some(MidOp {
+            after: deliveries,
+            action: MidOpAction::FailFsync(idx, n),
+        });
+    }
+
+    /// Whether a scheduled mid-operation fault is still waiting to fire.
+    pub fn scheduled_fault_pending(&self) -> bool {
+        self.mid_op.is_some()
+    }
+
+    /// Drop an unfired scheduled mid-operation fault.
+    pub fn clear_scheduled_fault(&mut self) {
+        self.mid_op = None;
+    }
+
+    /// Count down the scheduled mid-operation fault and fire it when due.
+    fn tick_mid_op(&mut self) {
+        let fire = match &mut self.mid_op {
+            Some(m) if m.after == 0 => true,
+            Some(m) => {
+                m.after -= 1;
+                false
+            }
+            None => false,
+        };
+        if fire {
+            if let Some(m) = self.mid_op.take() {
+                match m.action {
+                    MidOpAction::CrashStorage(idx) => self.crash_node(idx),
+                    MidOpAction::FailFsync(idx, n) => self.fail_fsync(idx, n),
+                }
+            }
+        }
+    }
+
+    /// Reclaim chunks that no file references any more. The primary computes the
+    /// live reference set and orders every holder to drop the orphans; the drop
+    /// is a durable WAL record on each storage node. Returns the chunks
+    /// reclaimed. No-op if there is no live primary to trust.
+    pub fn collect_garbage(&mut self) -> usize {
+        self.refresh_meta_roles();
+        let Some(primary) = self.primary_meta() else {
+            return 0;
+        };
+        let referenced = self.metas[&primary].referenced_chunks();
+        let mut orders: Vec<(u32, Hash)> = Vec::new();
+        for (&i, node) in &self.storages {
+            if self.net.is_down(NodeId::Storage(i)) {
+                continue;
+            }
+            for id in node.chunk_ids() {
+                if !referenced.contains(&id) {
+                    orders.push((i, id));
+                }
+            }
+        }
+        for (i, id) in &orders {
+            self.net
+                .send(NodeId::Meta(primary), NodeId::Storage(*i), &Message::DropChunk { id: *id });
+        }
+        while self.pump_step() {}
+        orders.len()
+    }
+
+    /// Number of live storage nodes that physically hold a chunk.
+    pub fn replica_count(&self, chunk: &Hash) -> usize {
+        self.live_replica_count(chunk)
+    }
+
+    /// Every chunk id physically stored on any storage node.
+    pub fn stored_chunks(&self) -> BTreeSet<Hash> {
+        let mut set = BTreeSet::new();
+        for node in self.storages.values() {
+            set.extend(node.chunk_ids());
+        }
+        set
     }
 
     /// Take a metadata node offline and re-elect the primary.

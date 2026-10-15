@@ -287,6 +287,11 @@ pub enum Message {
         /// Chunk ids held.
         chunks: Vec<Hash>,
     },
+    /// Metadata orders a storage node to drop an orphaned chunk (GC).
+    DropChunk {
+        /// Chunk id to reclaim.
+        id: Hash,
+    },
     /// Client submits a mutating metadata op to the primary.
     MetaOpMsg {
         /// Correlation id.
@@ -346,6 +351,7 @@ impl Message {
             Message::MetaCommitted { .. } => 11,
             Message::MetaQueryMsg { .. } => 12,
             Message::MetaQueryResp { .. } => 13,
+            Message::DropChunk { .. } => 14,
         }
     }
 
@@ -358,7 +364,9 @@ impl Message {
                 e.put_hash(id);
                 e.put_bytes(data);
             }
-            Message::StoreAck { id } | Message::FetchChunk { id } => e.put_hash(id),
+            Message::StoreAck { id }
+            | Message::FetchChunk { id }
+            | Message::DropChunk { id } => e.put_hash(id),
             Message::ChunkData { id, data } => {
                 e.put_hash(id);
                 match data {
@@ -476,6 +484,7 @@ impl Message {
                 req_id: d.get_uvarint()?,
                 result: decode_query_result(&mut d)?,
             }),
+            14 => Ok(Message::DropChunk { id: d.get_hash()? }),
             t => Err(Error::Decode(format!("bad message tag {t}"))),
         }
     }
@@ -651,6 +660,7 @@ mod tests {
                 node: 2,
                 chunks: vec![sha256(b"a"), sha256(b"b")],
             },
+            Message::DropChunk { id: sha256(b"x") },
             Message::MetaOpMsg {
                 req_id: 5,
                 op: MetaOp::Put {

@@ -19,6 +19,12 @@
 //!   (fewer than R storage nodes down, fewer than a metadata quorum down)
 //!   that must never happen.
 //!
+//! Faults are injected two ways. Between-op faults (crash, recover, partition)
+//! are set before an op runs. Mid-op faults schedule a storage-node crash to
+//! land between replica acks, partway through a write's message exchange, so
+//! the partial-write and mid-quorum paths are exercised rather than only the
+//! quiesced ones.
+//!
 //! Op count is controllable with ARCH_FUZZ_OPS.
 
 // Gate tests intentionally use terse helpers and magic seed constants, and
@@ -255,10 +261,26 @@ fn run_seed(seed: u64, ops: usize) {
             }
         }
 
-        let faults_active = !down_storage.is_empty() || !down_meta.is_empty() || partitioned;
+        let base_faults = !down_storage.is_empty() || !down_meta.is_empty() || partitioned;
 
         let op = r.below(7);
         let p = PATHS[r.below(PATHS.len() as u64) as usize];
+
+        // Mid-operation fault injection. For a write, schedule a storage-node
+        // crash to land a few message deliveries in -- i.e. between replica
+        // acks, not before the op. This exercises partial writes (a chunk that
+        // reached some replicas but not all) and the fault-between-acks path
+        // the old harness never touched. Bounded to one node while the cluster
+        // is otherwise healthy, so no chunk drops below a durable replica and
+        // the write is always recoverable.
+        let mut mid_fault_node: Option<u32> = None;
+        if op == 0 && !base_faults && r.below(3) == 0 {
+            let n = r.below(NODES as u64) as u32;
+            c.crash_storage_after(n, r.below(2) as u32);
+            mid_fault_node = Some(n);
+        }
+        let faults_active = base_faults || mid_fault_node.is_some();
+
         match op {
             0 => {
                 let data = r.bytes(2500);
@@ -421,6 +443,16 @@ fn run_seed(seed: u64, ops: usize) {
                     }
                     (Err(_), false) => {}
                 }
+            }
+        }
+
+        // Account for the scheduled crash: if it fired, the node is now down;
+        // if the op finished first, cancel it so it cannot leak into a later op.
+        if let Some(n) = mid_fault_node {
+            if c.scheduled_fault_pending() {
+                c.clear_scheduled_fault();
+            } else {
+                down_storage.insert(n);
             }
         }
     }
